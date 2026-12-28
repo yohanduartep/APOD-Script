@@ -279,6 +279,18 @@ def parse_candidate(item: object) -> Candidate | None:
     if parsed.path.rsplit("/", 1)[-1] in PLACEHOLDER_IMAGES:
         return None
     query = urllib.parse.parse_qs(parsed.query)
+    if "w" not in query or "h" not in query:
+        # NASA moved dimensions out of hdurl into basic_html's og:image meta tag.
+        match = re.search(
+            r'property="og:image"\s+content="([^"]+)"',
+            str(item.get("basic_html") or ""),
+        )
+        if not match:
+            return None
+        og_parsed = urllib.parse.urlparse(html.unescape(match.group(1)))
+        if og_parsed.path.rsplit("/", 1)[-1] in PLACEHOLDER_IMAGES:
+            return None
+        query = urllib.parse.parse_qs(og_parsed.query)
     try:
         width, height = int(query["w"][0]), int(query["h"][0])
     except (KeyError, ValueError):
