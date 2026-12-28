@@ -2,6 +2,7 @@
 
 import argparse
 import html
+import http.client
 import json
 import os
 import random
@@ -57,7 +58,6 @@ class Config:
     min_width: int
     min_height: int
     user_agent: str
-    dataset_categories: Path
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,16 @@ def positive_int(values: dict[str, str], name: str, default: int) -> int:
     return value
 
 
+def tolerance(values: dict[str, str]) -> float:
+    try:
+        value = float(values.get("ASPECT_TOLERANCE_PERCENT", "10"))
+    except ValueError as error:
+        raise RuntimeError("Invalid ASPECT_TOLERANCE_PERCENT") from error
+    if not 0 <= value < float("inf"):
+        raise RuntimeError("Invalid ASPECT_TOLERANCE_PERCENT")
+    return value
+
+
 def load_config() -> Config:
     values = load_env(SCRIPT_DIR / ".env")
     daily_path = expand_path(values.get("DAILY_PATH", str(Path.home() / "Pictures/apod.jpg")))
@@ -110,13 +120,10 @@ def load_config() -> Config:
         random_path=random_path,
         output_dir=expand_path(values.get("OUTPUT_DIR", str(daily_path.parent))),
         max_attempts=positive_int(values, "MAX_ATTEMPTS", 20),
-        tolerance=float(values.get("ASPECT_TOLERANCE_PERCENT", "10")),
+        tolerance=tolerance(values),
         min_width=positive_int(values, "MIN_WIDTH", 100),
         min_height=positive_int(values, "MIN_HEIGHT", 100),
         user_agent=values.get("USER_AGENT", "apod-script/3.0"),
-        dataset_categories=expand_path(
-            values.get("DATASET_CATEGORIES", str(SCRIPT_DIR.parent / "APOD-Dataset/categories"))
-        ),
     )
 
 
@@ -170,7 +177,8 @@ def request_json(config: Config, parameters: dict[str, str | int]) -> object:
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.load(response)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        # OSError covers URLError, timeouts and connection resets; ValueError covers bad JSON.
+        except (OSError, ValueError, http.client.HTTPException) as error:
             last_error = error
             if attempt == 0:
                 time.sleep(1)
@@ -220,6 +228,10 @@ def clear_quarantine(path: Path) -> None:
         stderr=subprocess.DEVNULL,
         check=False,
     )
+
+
+def convert_command() -> list[str]:
+    return [shutil.which("magick") or command_path("convert"), *MAGICK_LIMITS]
 
 
 def identify_command() -> list[str]:
@@ -325,7 +337,9 @@ def valid_url(value: object) -> bool:
     return urllib.parse.urlparse(value).scheme in {"http", "https"}
 
 
-def random_wallpaper(destination: Path, monitor: Monitor, config: Config, identify: list[str]) -> int:
+def random_wallpaper(
+    destination: Path, monitor: Monitor, config: Config, identify: list[str], used: set[str]
+) -> int:
     batch_failures = 0
     for attempt in range(1, config.max_attempts + 1):
         try:
@@ -337,40 +351,17 @@ def random_wallpaper(destination: Path, monitor: Monitor, config: Config, identi
             continue
         batch_failures = 0
         for candidate in candidates:
-            if not candidate_matches(candidate, monitor, config):
+            if candidate.image_url in used or not candidate_matches(candidate, monitor, config):
                 continue
             try:
                 download(candidate.image_url, destination, config)
-            except (OSError, RuntimeError, urllib.error.URLError, TimeoutError):
+            except (OSError, RuntimeError, http.client.HTTPException):
                 continue
             if image_matches(destination, monitor, config, identify):
+                used.add(candidate.image_url)
                 return attempt
             destination.unlink(missing_ok=True)
-    fallback_wallpaper(destination, monitor, config, identify)
-    print(f"No online match found after {attempt} batches; used local dataset fallback")
-    return attempt
-
-
-def fallback_wallpaper(destination: Path, monitor: Monitor, config: Config, identify: list[str]) -> None:
-    directory = config.dataset_categories / "crop-acceptable"
-    if not directory.is_dir():
-        raise RuntimeError(f"Dataset fallback category not found: {directory}")
-    candidates = [path for path in directory.iterdir() if path.is_file() and not path.is_symlink()]
-    random.shuffle(candidates)
-    for candidate in candidates:
-        try:
-            width, height = image_dimensions(candidate, identify)
-        except (OSError, RuntimeError, subprocess.SubprocessError, ValueError):
-            continue
-        if width < config.min_width or height < config.min_height:
-            continue
-        if (width >= height) != (monitor.width >= monitor.height):
-            continue
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(candidate, destination)
-        clear_quarantine(destination)
-        return
-    raise RuntimeError(f"No usable images found in dataset fallback category: {directory}")
+    raise RuntimeError(f"No matching image for {monitor.name} after {attempt} random batches")
 
 
 def daily_candidate(config: Config) -> Candidate | None:
@@ -394,6 +385,7 @@ def acquire_wallpapers(
     completed_monitors: list[Monitor] = []
     wallpapers: list[Path] = []
     failures = 0
+    used: set[str] = set()
     today = None if random_only or monitors[0].name in skipped else daily_candidate(config)
     for index, monitor in enumerate(monitors):
         if monitor.name in skipped:
@@ -407,14 +399,15 @@ def acquire_wallpapers(
                     try:
                         download(today.image_url, destination, config)
                         matched = image_matches(destination, monitor, config, identify)
-                    except (OSError, RuntimeError, urllib.error.URLError, TimeoutError):
+                        used.add(today.image_url)
+                    except (OSError, RuntimeError, http.client.HTTPException):
                         matched = False
                 if not matched:
                     destination = config.random_path
-                    random_wallpaper(destination, monitor, config, identify)
+                    random_wallpaper(destination, monitor, config, identify, used)
             else:
                 destination = config.output_dir / f"apod-{index + 1}.jpg"
-                random_wallpaper(destination, monitor, config, identify)
+                random_wallpaper(destination, monitor, config, identify, used)
             completed_monitors.append(monitor)
             wallpapers.append(destination)
             print(f"{monitor.name} ({monitor.size}): {destination}")
@@ -508,19 +501,6 @@ $.NSScreen.screens.js.map(function(screen) {
     return displayed
 
 
-def active_wallpapers(
-    monitors: list[Monitor], displayed: list[tuple[str, Path]]
-) -> dict[str, Path]:
-    paths = dict(displayed)
-    wallpapers: dict[str, Path] = {}
-    for monitor in monitors:
-        path = paths.get(monitor.name)
-        if path is None or not path.is_file():
-            raise RuntimeError(f"Active wallpaper not found for {monitor.name}")
-        wallpapers[monitor.name] = path
-    return wallpapers
-
-
 def clean_cache(displayed: list[tuple[str, Path]]) -> None:
     cache = Path.home() / "Library/Caches/APOD-Script"
     preserved = {path.resolve() for _, path in displayed}
@@ -550,7 +530,7 @@ def publish(wallpapers: dict[str, Path]) -> None:
         temporary = destination.with_name(f".{destination.name}.{time.time_ns()}.tmp.jpg")
         try:
             subprocess.run(
-                [command_path("magick"), *MAGICK_LIMITS, f"{wallpaper}[0]", "-strip", str(temporary)],
+                [*convert_command(), f"{wallpaper}[0]", "-strip", str(temporary)],
                 check=True,
                 capture_output=True,
                 timeout=60,
@@ -606,10 +586,7 @@ def main() -> int:
         application_failures = apply_wallpapers(completed_monitors, wallpapers)
         failures += application_failures
         displayed = displayed_wallpapers()
-        active = active_wallpapers(completed_monitors, displayed)
-        for monitor, wallpaper in zip(completed_monitors, wallpapers, strict=True):
-            active[monitor.name] = wallpaper
-        publish(active)
+        publish({monitor.name: wallpaper for monitor, wallpaper in zip(completed_monitors, wallpapers, strict=True)})
         clean_cache(displayed)
         print(f"Done: created {len(wallpapers)} monitor-matched wallpaper(s), {failures} failed")
         return 1 if failures else 0

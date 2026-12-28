@@ -34,5 +34,13 @@ class ParseCandidateTest(unittest.TestCase):
         )
 
 
+class ToleranceTest(unittest.TestCase):
+    def test_rejects_invalid_values(self) -> None:
+        self.assertEqual(nasa_apod.tolerance({}), 10.0)
+        for value in ("abc", "-1", "nan", "inf"):
+            with self.assertRaises(RuntimeError):
+                nasa_apod.tolerance({"ASPECT_TOLERANCE_PERCENT": value})
+
+
 if __name__ == "__main__":
     unittest.main()

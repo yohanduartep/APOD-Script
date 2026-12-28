@@ -5,9 +5,8 @@ Images are matched to each display's aspect ratio when possible, then stretched 
 the screen without cropping. Connected displays are detected at runtime, so the script
 also works with only the MacBook screen.
 
-If no suitable online image is found within the configured attempts, the script chooses
-a random local image from the APOD dataset's `crop-acceptable` category, filtered to
-match the display's orientation.
+If an image does not fit a display, the script tries more random APOD dates. It stops
+after `MAX_ATTEMPTS` batches of 25 days, and that display keeps its current wallpaper.
 
 ## Current wallpapers
 
@@ -24,9 +23,6 @@ brew install imagemagick python
 `nasa_apod.sh` starts the Python script used by the daily LaunchAgent. Image
 paths are stored in `.env`. Images come from the NASA Science APOD feed, which needs no
 API key.
-
-The dataset categories default to the sibling `APOD-Dataset/categories` directory. Set
-`DATASET_CATEGORIES` in `.env` only if that directory moves elsewhere.
 
 Keep a display's current wallpaper while updating and publishing the others:
 
